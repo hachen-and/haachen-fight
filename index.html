@@ -1004,10 +1004,14 @@ function netJoinRoom(code){
  });
  peer.on('disconnected',()=>{try{peer.reconnect();}catch(e){}});
 }
-// ===== ランダムマッチング（固定キューID haachen-fight-queue-1..8）=====
-// 各スロットを順に「接続を試す→待機中ホストがいればハンドシェイクで成立、
-// いなければ自分がそのIDでホスト待機、対戦中なら mm-busy を受けて次スロットへ」。
-// 同時押しの競合は unavailable-id → 再度接続試行、で解消する。
+// ===== ランダムマッチング（固定キューID haachen-fight-queue-1..4、claim-first方式）=====
+// 実PeerJSクラウド検証(2027-01-01): 存在しないIDへ接続しても peer-unavailable は
+// 20秒以上返ってこない（サーバーが無応答）。旧方式は「peer-unavailable→自分が待機」
+// 前提だったため誰も待機側になれず永久にマッチしなかった。
+// 新方式: まず自分がスロットIDの取得(claim)を試みる。
+//  - 取得できたらホストとして待機（一定時間で次スロットへ回転し、別スロット待機者とも出会える）
+//  - ID-TAKEN(unavailable-id)なら待機者がいるので、そちらへ接続してゲストになる
+//  - 対戦中スロットは mm-busy が返るので次スロットへ。接続無応答(ゾンビ等)も次スロットへ
 function netMatchmake(){
  if(netNoPeerJs()){netError('通信の準備ができなかったよ…<br>ネットにつながってるか確認して、もう一度試してね。');return;}
  const gen=++net.mmGen;
@@ -1020,6 +1024,7 @@ function netMatchmake(){
  if(net.mmTimer)clearInterval(net.mmTimer);
  net.mmTimer=setInterval(()=>{const el=$('mmElapsed');
   if(el)el.textContent=Math.floor((Date.now()-t0)/1000);},500);
+ const SLOTS=4;
  let fails=0;
  const alive=()=>gen===net.mmGen&&mode==='online'&&!net.dead;
  const stopTimer=()=>{if(net.mmTimer){clearInterval(net.mmTimer);net.mmTimer=null;}};
@@ -1031,75 +1036,120 @@ function netMatchmake(){
  const failHard=()=>{if(!alive())return;stopTimer();
   netError('マッチングできなかったよ…<br>ネットの状態を確認して、もう一度試してね。');};
  const later=(fn,ms)=>setTimeout(()=>{if(alive())fn();},ms);
+ const nextSlot=s=>s%SLOTS+1;
 
- function probe(slot){
+ // スロットを1つ試す: まずclaim、取れなければ接続
+ function attempt(slot){
   if(!alive())return;
-  if(slot>8){later(()=>probe(1),2500);return;} // 全スロット対戦中→少し待って再探索
+  const qid='haachen-fight-queue-'+slot;
+  let peer,settled=false,opened=false;
+  try{peer=new Peer(qid);}catch(e){if(++fails>=8)failHard();else later(()=>attempt(slot),2000);return;}
+  net.peer=peer;net.conn=null;
+  // claimの結果(open / unavailable-id)が来ないまま固まったら次スロットへ
+  const claimTimer=setTimeout(()=>{
+   if(settled||opened||!alive())return;
+   settled=true;try{peer.destroy();}catch(e){}
+   attempt(nextSlot(slot));
+  },10000);
+  peer.on('open',()=>{
+   if(!alive()||settled)return;
+   opened=true;fails=0;clearTimeout(claimTimer);
+   hostWait(slot,peer,()=>settled,()=>{settled=true;});
+  });
+  peer.on('error',err=>{
+   if(!alive()||settled)return;
+   if(err&&err.type==='unavailable-id'){
+    // 待機者（か対戦中）がいる → 接続を試みる
+    settled=true;clearTimeout(claimTimer);
+    try{peer.destroy();}catch(e){}
+    later(()=>joinSlot(slot),300+Math.random()*400);
+   }else if(++fails>=8){settled=true;clearTimeout(claimTimer);failHard();}
+   else{settled=true;clearTimeout(claimTimer);try{peer.destroy();}catch(e){}
+    later(()=>attempt(slot),2000);}
+  });
+  peer.on('disconnected',()=>{try{peer.reconnect();}catch(e){}});
+ }
+
+ // ホスト待機。一定時間相手が来なければIDを手放して次スロットを試す
+ // （別スロットで待機している相手と出会うため。接続交渉中は延長する）
+ function hostWait(slot,peer,isSettled,settle){
+  let cycleTimer=null;
+  const armCycle=()=>{
+   clearTimeout(cycleTimer);
+   cycleTimer=setTimeout(()=>{
+    if(!alive()||isSettled())return;
+    if(net.conn){armCycle();return;} // 接続交渉中は待つ
+    settle();try{peer.destroy();}catch(e){}
+    later(()=>attempt(nextSlot(slot)),300+Math.random()*1200);
+   },14000+Math.random()*8000);
+  };
+  armCycle();
+  peer.on('connection',conn=>{
+   if(!alive()){try{conn.close();}catch(e){}return;}
+   if(isSettled()){ // 対戦確定後の3人目にはbusyを返して次スロットへ回す
+    conn.on('open',()=>{try{conn.send({t:'mm-busy'});}catch(e){}
+     setTimeout(()=>{try{conn.close();}catch(e){}},300);});
+    return;
+   }
+   if(net.conn&&net.conn!==conn){
+    // 既に交渉中の接続がある。新しい接続で置き換える（相手の再試行を弾かない）
+    try{net.conn.close();}catch(e){}
+   }
+   net.conn=conn;
+   const helloTimer=setTimeout(()=>{
+    if(!isSettled()&&net.conn===conn){net.conn=null;try{conn.close();}catch(e){}}},15000);
+   conn.on('data',d=>{
+    if(isSettled()||net.conn!==conn||!d||d.t!=='mm-hello')return;
+    settle();clearTimeout(helloTimer);clearTimeout(cycleTimer);
+    try{conn.send({t:'mm-ok'});}catch(e){}
+    matched('host',peer,conn);
+   });
+   conn.on('close',()=>{clearTimeout(helloTimer);
+    if(!isSettled()&&net.conn===conn)net.conn=null;});
+  });
+ }
+
+ // 待機中ホストへ接続してゲストになる
+ function joinSlot(slot){
+  if(!alive())return;
   const qid='haachen-fight-queue-'+slot;
   let peer,settled=false;
-  try{peer=new Peer();}catch(e){if(++fails>=6)failHard();else later(()=>probe(slot),2000);return;}
+  try{peer=new Peer();}catch(e){if(++fails>=8)failHard();else later(()=>attempt(slot),2000);return;}
   net.peer=peer;net.conn=null;
-  const done=fn=>{if(settled)return;settled=true;clearTimeout(timer);fn();};
-  const timer=setTimeout(()=>done(()=>{ // 応答なし（古い待機/対戦中）→次スロット
-   try{peer.destroy();}catch(e){}probe(slot+1);}),4500);
+  const done=fn=>{if(settled)return;settled=true;clearTimeout(timer);clearInterval(helloInt);fn();};
+  // DataChannel open〜mm-ok までモバイル回線では数秒かかりうるので長めに待つ。
+  // 無応答ならゾンビ/対戦中の可能性として次スロットへ（claimし直す側に回る）
+  const timer=setTimeout(()=>done(()=>{
+   try{peer.destroy();}catch(e){}attempt(nextSlot(slot));}),12000);
+  let helloInt=null;
   peer.on('open',()=>{
    if(!alive()||settled)return;
    fails=0;
    const conn=peer.connect(qid,{reliable:true});
    net.conn=conn;
-   conn.on('open',()=>{try{conn.send({t:'mm-hello'});}catch(e){}});
+   const hello=()=>{try{if(conn.open)conn.send({t:'mm-hello'});}catch(e){}};
+   conn.on('open',hello);
+   helloInt=setInterval(hello,2000); // hello再送（取りこぼし対策）
    conn.on('data',d=>{
     if(!d||typeof d!=='object')return;
     if(d.t==='mm-ok')done(()=>matched('guest',peer,conn));
-    else if(d.t==='mm-busy')done(()=>{try{peer.destroy();}catch(e){}probe(slot+1);});
+    else if(d.t==='mm-busy')done(()=>{try{peer.destroy();}catch(e){}attempt(nextSlot(slot));});
    });
-   conn.on('close',()=>{if(!settled)done(()=>{try{peer.destroy();}catch(e){}probe(slot+1);});});
+   conn.on('close',()=>{if(!settled)done(()=>{
+    try{peer.destroy();}catch(e){}later(()=>attempt(slot),600);});});
   });
   peer.on('error',err=>{
    if(!alive()||settled)return;
-   if(err&&err.type==='peer-unavailable'){ // 空きスロット→自分がホスト待機
-    done(()=>{try{peer.destroy();}catch(e){}claim(slot);});
-   }else if(++fails>=6){done(failHard);}
-   else done(()=>{try{peer.destroy();}catch(e){}later(()=>probe(slot),2000);});
+   if(err&&err.type==='peer-unavailable'){
+    // 相手がちょうど離れた → 自分がclaimし直す
+    done(()=>{try{peer.destroy();}catch(e){}later(()=>attempt(slot),600);});
+   }else if(++fails>=8){done(failHard);}
+   else done(()=>{try{peer.destroy();}catch(e){}later(()=>attempt(slot),2000);});
   });
   peer.on('disconnected',()=>{try{peer.reconnect();}catch(e){}});
  }
- function claim(slot){
-  if(!alive())return;
-  const qid='haachen-fight-queue-'+slot;
-  let peer,settled=false;
-  try{peer=new Peer(qid);}catch(e){later(()=>probe(slot),2000);return;}
-  net.peer=peer;net.conn=null;
-  peer.on('open',()=>{fails=0;});
-  peer.on('connection',conn=>{
-   if(!alive()){try{conn.close();}catch(e){}return;}
-   if(net.conn){ // 既に相手確定/確認中→3人目はお断り（対戦中スロットの誤接続防止）
-    conn.on('open',()=>{try{conn.send({t:'mm-busy'});}catch(e){}
-     setTimeout(()=>{try{conn.close();}catch(e){}},300);});
-    return;
-   }
-   net.conn=conn;
-   const helloTimer=setTimeout(()=>{ // ハンドシェイク来ない接続は切って待機継続
-    if(!settled&&net.conn===conn){net.conn=null;try{conn.close();}catch(e){}}},5000);
-   conn.on('data',d=>{
-    if(settled||!d||d.t!=='mm-hello')return;
-    settled=true;clearTimeout(helloTimer);
-    try{conn.send({t:'mm-ok'});}catch(e){}
-    matched('host',peer,conn);
-   });
-   conn.on('close',()=>{clearTimeout(helloTimer);
-    if(!settled&&net.conn===conn)net.conn=null;});
-  });
-  peer.on('error',err=>{
-   if(!alive()||settled)return;
-   if(err&&err.type==='unavailable-id'){ // 競合: 先に取られた→その相手へ接続を試す
-    try{peer.destroy();}catch(e){}later(()=>probe(slot),600);
-   }else if(++fails>=6){failHard();}
-   else{try{peer.destroy();}catch(e){}later(()=>probe(slot),2000);}
-  });
-  peer.on('disconnected',()=>{try{peer.reconnect();}catch(e){}});
- }
- probe(1);
+
+ attempt(1);
 }
 
 function netBindConn(onOpen){

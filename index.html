@@ -143,6 +143,7 @@ button.act.dim{opacity:.45}
 .netBtn{display:block;margin:10px auto;font-size:clamp(18px,3.8vh,24px);font-weight:bold;padding:13px 40px;border:none;border-radius:999px;background:#e84393;color:#fff;box-shadow:0 5px 0 #b02a6b;cursor:pointer;font-family:inherit;min-width:min(78vw,340px)}
 .netBtn.sub{background:#fff;color:#c2185b;border:3px solid #e84393;box-shadow:0 5px 0 #f48fb1}
 .netBtn:active{transform:translateY(3px);box-shadow:none}
+#netBody p.mmStatus{font-size:13px;line-height:1.5;color:#a14a72;background:rgba(255,255,255,.7);border:2px dashed #f48fb1;border-radius:12px;padding:6px 14px;margin:0 auto 12px;max-width:min(88vw,520px)}
 #netCode{font-size:40px;font-weight:bold;letter-spacing:12px;text-align:center;width:min(70vw,280px);padding:10px;border:3px solid #e84393;border-radius:16px;color:#c2185b;background:#fff;font-family:inherit;touch-action:auto;user-select:text;-webkit-user-select:text;outline:none}
 #howClose{font-size:20px;font-weight:bold;padding:12px 44px;border:none;border-radius:999px;background:#e84393;color:#fff;box-shadow:0 4px 0 #b02a6b;cursor:pointer;font-family:inherit}
 
@@ -1019,22 +1020,28 @@ function netMatchmake(){
  const t0=Date.now();
  netShow('<p>🎲 相手を探してるよ…<br>相手を待ってるよ… <b id="mmElapsed">0</b>秒</p>'
   +'<p>同じくランダムマッチングを押した人と自動でつながるよ。</p>'
+  +'<p class="mmStatus" id="mmStatus">状態: 準備中…（ver.6）</p>'
   +'<button class="netBtn sub" id="mmCancel">やめる</button>');
  $('mmCancel').addEventListener('click',()=>{audio();showTitle();});
  if(net.mmTimer)clearInterval(net.mmTimer);
  net.mmTimer=setInterval(()=>{const el=$('mmElapsed');
   if(el)el.textContent=Math.floor((Date.now()-t0)/1000);},500);
  const SLOTS=4;
- let fails=0;
+ let fails=0,lastStatus='';
  const alive=()=>gen===net.mmGen&&mode==='online'&&!net.dead;
+ // 状態表示（実機で何が起きているか読み上げて報告できるように）
+ const mmStatus=txt=>{lastStatus=txt;if(!alive())return;
+  const el=$('mmStatus');if(el)el.textContent='状態: '+txt+'（ver.6）';};
  const stopTimer=()=>{if(net.mmTimer){clearInterval(net.mmTimer);net.mmTimer=null;}};
  const matched=(role,peer,conn)=>{
   if(!alive())return;
+  mmStatus('相手とつながったよ！');
   stopTimer();net.role=role;net.peer=peer;net.conn=conn;
   netBindConn();
  };
  const failHard=()=>{if(!alive())return;stopTimer();
-  netError('マッチングできなかったよ…<br>ネットの状態を確認して、もう一度試してね。');};
+  netError('マッチングできなかったよ…<br>ネットの状態を確認して、もう一度試してね。'
+   +'<br><span style="font-size:13px;color:#a14a72">最後の状態: '+lastStatus+'（ver.6）</span>');};
  const later=(fn,ms)=>setTimeout(()=>{if(alive())fn();},ms);
  const nextSlot=s=>s%SLOTS+1;
 
@@ -1042,48 +1049,67 @@ function netMatchmake(){
  function attempt(slot){
   if(!alive())return;
   const qid='haachen-fight-queue-'+slot;
+  mmStatus('部屋'+slot+'を確認中…');
   let peer,settled=false,opened=false;
-  try{peer=new Peer(qid);}catch(e){if(++fails>=8)failHard();else later(()=>attempt(slot),2000);return;}
+  try{peer=new Peer(qid);}catch(e){mmStatus('エラー（部屋'+slot+'を作れなかった）');
+   if(++fails>=8)failHard();else later(()=>attempt(slot),2000);return;}
   net.peer=peer;net.conn=null;
   // claimの結果(open / unavailable-id)が来ないまま固まったら次スロットへ
   const claimTimer=setTimeout(()=>{
    if(settled||opened||!alive())return;
-   settled=true;try{peer.destroy();}catch(e){}
+   settled=true;mmStatus('部屋'+slot+'の確認が長引いたので次へ');
+   try{peer.destroy();}catch(e){}
    attempt(nextSlot(slot));
   },10000);
   peer.on('open',()=>{
    if(!alive()||settled)return;
    opened=true;fails=0;clearTimeout(claimTimer);
+   mmStatus('部屋'+slot+'で待機中（待つ側）');
    hostWait(slot,peer,()=>settled,()=>{settled=true;});
   });
   peer.on('error',err=>{
    if(!alive()||settled)return;
-   if(err&&err.type==='unavailable-id'){
+   const type=(err&&err.type)||'unknown';
+   if(opened){
+    // 待機開始後のエラーで即座に部屋を捨てない（回転タイマーで次へ移る）。
+    // 旧実装はここでpeerを破棄して同じ部屋を取り直そうとし、
+    // 自分の残した登録とぶつかって無駄な往復をしていた。
+    mmStatus('部屋'+slot+'で待機中（待つ側）・エラー '+type);
+    return;
+   }
+   if(type==='unavailable-id'){
     // 待機者（か対戦中）がいる → 接続を試みる
     settled=true;clearTimeout(claimTimer);
+    mmStatus('部屋'+slot+'に相手がいるみたい。接続中…');
     try{peer.destroy();}catch(e){}
     later(()=>joinSlot(slot),300+Math.random()*400);
-   }else if(++fails>=8){settled=true;clearTimeout(claimTimer);failHard();}
-   else{settled=true;clearTimeout(claimTimer);try{peer.destroy();}catch(e){}
+   }else if(++fails>=8){settled=true;clearTimeout(claimTimer);
+    mmStatus('エラー '+type);failHard();}
+   else{settled=true;clearTimeout(claimTimer);
+    mmStatus('エラー '+type+'（部屋'+slot+'、もう一度試す）');
+    try{peer.destroy();}catch(e){}
     later(()=>attempt(slot),2000);}
   });
-  peer.on('disconnected',()=>{try{peer.reconnect();}catch(e){}});
+  peer.on('disconnected',()=>{if(alive()&&!settled)
+   mmStatus('部屋'+slot+'で待機中（待つ側）・再接続中…');
+   try{peer.reconnect();}catch(e){}});
  }
 
  // ホスト待機。一定時間相手が来なければIDを手放して次スロットを試す
  // （別スロットで待機している相手と出会うため。接続交渉中は延長する）
  function hostWait(slot,peer,isSettled,settle){
   let cycleTimer=null;
-  const armCycle=()=>{
+  const armCycle=ms=>{
    clearTimeout(cycleTimer);
    cycleTimer=setTimeout(()=>{
     if(!alive()||isSettled())return;
-    if(net.conn){armCycle();return;} // 接続交渉中は待つ
-    settle();try{peer.destroy();}catch(e){}
+    if(net.conn){armCycle(3000);return;} // 交渉中は短い間隔で様子見（回転が長く止まらないように）
+    settle();mmStatus('部屋'+slot+'を空けて次を探す');
+    try{peer.destroy();}catch(e){}
     later(()=>attempt(nextSlot(slot)),300+Math.random()*1200);
-   },14000+Math.random()*8000);
+   },ms);
   };
-  armCycle();
+  armCycle(14000+Math.random()*8000);
   peer.on('connection',conn=>{
    if(!alive()){try{conn.close();}catch(e){}return;}
    if(isSettled()){ // 対戦確定後の3人目にはbusyを返して次スロットへ回す
@@ -1096,8 +1122,11 @@ function netMatchmake(){
     try{net.conn.close();}catch(e){}
    }
    net.conn=conn;
+   mmStatus('部屋'+slot+'で待機中（待つ側）・相手が接続してきた。交渉中…');
    const helloTimer=setTimeout(()=>{
-    if(!isSettled()&&net.conn===conn){net.conn=null;try{conn.close();}catch(e){}}},15000);
+    if(!isSettled()&&net.conn===conn){net.conn=null;
+     mmStatus('部屋'+slot+'で待機中（待つ側）・相手の応答なし');
+     try{conn.close();}catch(e){}}},12000);
    conn.on('data',d=>{
     if(isSettled()||net.conn!==conn||!d||d.t!=='mm-hello')return;
     settle();clearTimeout(helloTimer);clearTimeout(cycleTimer);
@@ -1105,7 +1134,8 @@ function netMatchmake(){
     matched('host',peer,conn);
    });
    conn.on('close',()=>{clearTimeout(helloTimer);
-    if(!isSettled()&&net.conn===conn)net.conn=null;});
+    if(!isSettled()&&net.conn===conn){net.conn=null;
+     mmStatus('部屋'+slot+'で待機中（待つ側）・相手が離れた');}});
   });
  }
 
@@ -1113,38 +1143,51 @@ function netMatchmake(){
  function joinSlot(slot){
   if(!alive())return;
   const qid='haachen-fight-queue-'+slot;
+  mmStatus('部屋'+slot+'に接続中…（入る側）');
   let peer,settled=false;
-  try{peer=new Peer();}catch(e){if(++fails>=8)failHard();else later(()=>attempt(slot),2000);return;}
+  try{peer=new Peer();}catch(e){mmStatus('エラー（接続の準備ができなかった）');
+   if(++fails>=8)failHard();else later(()=>attempt(slot),2000);return;}
   net.peer=peer;net.conn=null;
-  const done=fn=>{if(settled)return;settled=true;clearTimeout(timer);clearInterval(helloInt);fn();};
+  let helloInt=null;
+  const done=fn=>{if(settled)return;settled=true;clearTimeout(timer);
+   if(helloInt){clearInterval(helloInt);helloInt=null;}fn();};
   // DataChannel open〜mm-ok までモバイル回線では数秒かかりうるので長めに待つ。
   // 無応答ならゾンビ/対戦中の可能性として次スロットへ（claimし直す側に回る）
   const timer=setTimeout(()=>done(()=>{
+   mmStatus('部屋'+slot+'の相手から応答なし。次を探す');
    try{peer.destroy();}catch(e){}attempt(nextSlot(slot));}),12000);
-  let helloInt=null;
   peer.on('open',()=>{
    if(!alive()||settled)return;
    fails=0;
    const conn=peer.connect(qid,{reliable:true});
    net.conn=conn;
-   const hello=()=>{try{if(conn.open)conn.send({t:'mm-hello'});}catch(e){}};
-   conn.on('open',hello);
+   const hello=()=>{
+    if(!alive()||settled){ // キャンセル後に再送タイマーが残らないように
+     if(helloInt){clearInterval(helloInt);helloInt=null;}return;}
+    try{if(conn.open)conn.send({t:'mm-hello'});}catch(e){}};
+   conn.on('open',()=>{mmStatus('部屋'+slot+'につながった。相手の返事待ち…');hello();});
    helloInt=setInterval(hello,2000); // hello再送（取りこぼし対策）
    conn.on('data',d=>{
     if(!d||typeof d!=='object')return;
     if(d.t==='mm-ok')done(()=>matched('guest',peer,conn));
-    else if(d.t==='mm-busy')done(()=>{try{peer.destroy();}catch(e){}attempt(nextSlot(slot));});
+    else if(d.t==='mm-busy')done(()=>{
+     mmStatus('部屋'+slot+'は対戦中だった。次を探す');
+     try{peer.destroy();}catch(e){}attempt(nextSlot(slot));});
    });
    conn.on('close',()=>{if(!settled)done(()=>{
+    mmStatus('部屋'+slot+'との接続が切れた。もう一度試す');
     try{peer.destroy();}catch(e){}later(()=>attempt(slot),600);});});
   });
   peer.on('error',err=>{
    if(!alive()||settled)return;
-   if(err&&err.type==='peer-unavailable'){
+   const type=(err&&err.type)||'unknown';
+   if(type==='peer-unavailable'){
     // 相手がちょうど離れた → 自分がclaimし直す
-    done(()=>{try{peer.destroy();}catch(e){}later(()=>attempt(slot),600);});
-   }else if(++fails>=8){done(failHard);}
-   else done(()=>{try{peer.destroy();}catch(e){}later(()=>attempt(slot),2000);});
+    done(()=>{mmStatus('部屋'+slot+'の相手がいなくなった。自分が待つ側になる');
+     try{peer.destroy();}catch(e){}later(()=>attempt(slot),600);});
+   }else if(++fails>=8){done(()=>{mmStatus('エラー '+type);failHard();});}
+   else done(()=>{mmStatus('エラー '+type+'（部屋'+slot+'、もう一度試す）');
+    try{peer.destroy();}catch(e){}later(()=>attempt(slot),2000);});
   });
   peer.on('disconnected',()=>{try{peer.reconnect();}catch(e){}});
  }
